@@ -51,6 +51,54 @@ impl Storage {
         Self::replace_json(&self.directory.join("history.json"), history)
     }
 
+    pub fn images_dir(&self) -> PathBuf {
+        self.directory.join("images")
+    }
+
+    pub fn save_image(&self, filename: &str, bytes: &[u8]) -> io::Result<()> {
+        let dir = self.images_dir();
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(filename);
+        if path.exists() {
+            return Ok(());
+        }
+        let tmp = dir.join(format!("{filename}.tmp"));
+        let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    pub fn load_image(&self, filename: &str) -> io::Result<Vec<u8>> {
+        fs::read(self.images_dir().join(filename))
+    }
+
+    pub fn prune_images(&self, history: &[ClipboardEntry]) {
+        let dir = self.images_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        let mut referenced = std::collections::HashSet::new();
+        for entry in history {
+            if let Some(image) = &entry.image {
+                for name in image.referenced_files() {
+                    referenced.insert(name);
+                }
+            }
+        }
+        for item in entries.flatten() {
+            let path = item.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if !referenced.contains(name) {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn load_settings(&self) -> io::Result<Settings> {
         match Self::read_json(&self.directory.join("settings.json")) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),

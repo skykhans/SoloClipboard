@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{cell::Cell, io, mem, ptr, rc::Rc};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Graphics::Dwm::{DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_WINDOW_CORNER_PREFERENCE},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::{
@@ -433,6 +434,13 @@ impl TrayWindow {
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as LPARAM);
             let large = LoadIconW(instance, ICON_RESOURCE);
             SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, large as LPARAM);
+            let corner_preference = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const corner_preference).cast(),
+                mem::size_of_val(&corner_preference) as u32,
+            );
             Ok(tray)
         }
     }
@@ -490,6 +498,11 @@ impl TrayWindow {
 
     pub fn hide(&self) {
         self.0.hide();
+    }
+
+    pub fn is_visible(&self) -> bool {
+        let hwnd = self.0.hwnd.get();
+        !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 }
     }
 
     pub fn set_interactive(&self, enabled: bool) {

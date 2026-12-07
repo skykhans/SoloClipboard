@@ -1,14 +1,15 @@
-use crate::clipboard::{ClipboardEntry, ClipboardMonitor};
+use crate::clipboard::{ClipboardEntry, ClipboardImage, ClipboardMonitor};
 use crate::desktop::{self, Settings, Shortcut, TrayWindow};
 use crate::search::TextInput;
 use crate::storage::Storage;
 use chrono::{Datelike, Local, Months, NaiveDate};
 use gpui::{prelude::*, *};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -17,6 +18,47 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const BUTTON_COLORS: (u32, u32) = (0x30343e, 0x404655);
 const PRIMARY_BUTTON_COLORS: (u32, u32) = (0x31527d, 0x3c6498);
+const THUMBNAIL_CACHE_CAP: usize = 40;
+const DEFAULT_VISIBLE_LIMIT: usize = 50;
+const VISIBLE_PAGE_SIZE: usize = 50;
+
+struct ThumbnailCache {
+    entries: VecDeque<(String, Arc<Image>)>,
+}
+
+impl ThumbnailCache {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn get_or_load(
+        &mut self,
+        image: &ClipboardImage,
+        storage: Option<&Storage>,
+    ) -> Option<Arc<Image>> {
+        let Some(key) = image.cache_key() else {
+            return image.load_thumbnail(storage);
+        };
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            let entry = self.entries.remove(pos).unwrap();
+            let result = entry.1.clone();
+            self.entries.push_back(entry);
+            return Some(result);
+        }
+        let loaded = image.load_thumbnail(storage)?;
+        self.entries.push_back((key.to_owned(), loaded.clone()));
+        while self.entries.len() > THUMBNAIL_CACHE_CAP {
+            self.entries.pop_front();
+        }
+        Some(loaded)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
 
 fn search_highlights(text: &str, query: &str) -> Vec<(Range<usize>, HighlightStyle)> {
     if query.is_empty() {
@@ -193,6 +235,9 @@ pub struct ClipboardView {
     start_with_windows: Option<bool>,
     shortcut_focus: FocusHandle,
     dirty: bool,
+    was_visible: bool,
+    thumbnails: ThumbnailCache,
+    visible_limit: usize,
     _search_subscription: Subscription,
     _escape_subscription: Subscription,
 }
@@ -229,6 +274,7 @@ impl ClipboardView {
         let search = cx.new(TextInput::search);
         let search_subscription = cx.observe(&search, |view, _, cx| {
             view.date_menu = None;
+            view.visible_limit = DEFAULT_VISIBLE_LIMIT;
             cx.notify();
         });
         let escape_subscription = cx.observe_keystrokes(|view, event, window, cx| {
@@ -248,11 +294,14 @@ impl ClipboardView {
         cx.spawn(async |view, cx| loop {
             if view
                 .update(cx, |view, cx| {
-                    let captured = view.monitor.capture(cx);
+                    let captured = view.monitor.capture(view.storage.as_ref(), cx);
+                    let visible = view.tray.as_ref().is_none_or(TrayWindow::is_visible);
+                    let visibility_changed = visible != view.was_visible;
+                    view.was_visible = visible;
                     view.dirty |= captured;
                     if view.storage.is_some() && view.dirty {
                         view.persist(cx);
-                    } else if captured {
+                    } else if captured || visibility_changed {
                         cx.notify();
                     }
                 })
@@ -265,8 +314,16 @@ impl ClipboardView {
                 .await;
         })
         .detach();
+        let mut monitor = ClipboardMonitor::new(history);
+        if let Some(storage) = &storage {
+            if monitor.migrate_images(storage) {
+                let _ = storage.save_history(&monitor.history);
+            }
+            storage.prune_images(&monitor.history);
+        }
+        let was_visible = tray.as_ref().is_none_or(TrayWindow::is_visible);
         Self {
-            monitor: ClipboardMonitor::new(history),
+            monitor,
             storage,
             search,
             history_scroll: ScrollHandle::new(),
@@ -283,6 +340,9 @@ impl ClipboardView {
             start_with_windows: None,
             shortcut_focus: cx.focus_handle(),
             dirty: false,
+            was_visible,
+            thumbnails: ThumbnailCache::new(),
+            visible_limit: DEFAULT_VISIBLE_LIMIT,
             _search_subscription: search_subscription,
             _escape_subscription: escape_subscription,
         }
@@ -491,7 +551,7 @@ impl ClipboardView {
             };
             let _ = view.update(cx, |view, cx| match result {
                 Ok(history) => {
-                    let count = view.monitor.import(history);
+                    let count = view.monitor.import(history, view.storage.as_ref());
                     view.set_transfer_status((format!("已导入 {count} 条新记录"), false), cx);
                     if count > 0 || view.dirty {
                         view.save_history_change(cx);
@@ -512,13 +572,16 @@ impl ClipboardView {
             let result = choice.await;
             let _ = view.update(cx, |view, cx| {
                 let status = match result {
-                    Ok(Ok(Some(path))) => match Storage::write(&path, &view.monitor.history) {
-                        Ok(()) => (
-                            format!("已导出 {} 条记录", view.monitor.history.len()),
-                            false,
-                        ),
-                        Err(error) => (format!("导出失败：{error}"), true),
-                    },
+                    Ok(Ok(Some(path))) => {
+                        let portable = view.monitor.export_portable(view.storage.as_ref());
+                        match Storage::write(&path, &portable) {
+                            Ok(()) => (
+                                format!("已导出 {} 条记录", portable.len()),
+                                false,
+                            ),
+                            Err(error) => (format!("导出失败：{error}"), true),
+                        }
+                    }
                     Ok(Ok(None)) => return,
                     Ok(Err(error)) => (format!("导出失败：{error}"), true),
                     Err(error) => (format!("导出失败：{error}"), true),
@@ -534,6 +597,9 @@ impl ClipboardView {
             self.monitor
                 .history
                 .retain(|entry| !selection.contains(&entry.id));
+            if let Some(storage) = &self.storage {
+                storage.prune_images(&self.monitor.history);
+            }
             self.save_history_change(cx);
         }
     }
@@ -652,6 +718,57 @@ impl ClipboardView {
                     if let Some(selected) = &mut view.selection {
                         selected.retain(|id| !selection.contains(id));
                     }
+                    if let Some(storage) = &view.storage {
+                        storage.prune_images(&view.monitor.history);
+                    }
+                    view.save_history_change(cx);
+                    view.close_history_panel(window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn confirm_delete_month(
+        &mut self,
+        month: NaiveDate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selection: HashSet<_> = self
+            .monitor
+            .history
+            .iter()
+            .filter(|entry| {
+                let d = entry.timestamp.date_naive();
+                d.year() == month.year() && d.month() == month.month()
+            })
+            .map(|entry| entry.id)
+            .collect();
+        if selection.is_empty() {
+            return;
+        }
+        let title = format!("删除 {} 的全部记录？", month.format("%Y 年 %m 月"));
+        let message = format!("将删除该月共 {} 条记录，包含置顶记录。", selection.len());
+        let response = window.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some(&message),
+            &[PromptButton::cancel("取消"), PromptButton::ok("删除")],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            if response.await == Ok(1) {
+                let _ = view.update_in(cx, |view, window, cx| {
+                    view.monitor
+                        .history
+                        .retain(|entry| !selection.contains(&entry.id));
+                    if let Some(selected) = &mut view.selection {
+                        selected.retain(|id| !selection.contains(id));
+                    }
+                    if let Some(storage) = &view.storage {
+                        storage.prune_images(&view.monitor.history);
+                    }
                     view.save_history_change(cx);
                     view.close_history_panel(window, cx);
                 });
@@ -663,23 +780,27 @@ impl ClipboardView {
     fn delete_calendar(&self, month: NaiveDate, cx: &Context<Self>) -> impl IntoElement {
         let previous = month.checked_sub_months(Months::new(1));
         let next = month.checked_add_months(Months::new(1));
-        let dates_with_records: HashSet<_> = self
-            .monitor
-            .history
-            .iter()
-            .map(|entry| entry.timestamp.date_naive())
-            .filter(|date| date.year() == month.year() && date.month() == month.month())
-            .collect();
+        let today = Local::now().date_naive();
+        let current_month = today.with_day(1).unwrap();
+        let mut counts_by_date: BTreeMap<NaiveDate, usize> = BTreeMap::new();
+        for entry in &self.monitor.history {
+            let date = entry.timestamp.date_naive();
+            if date.year() == month.year() && date.month() == month.month() {
+                *counts_by_date.entry(date).or_default() += 1;
+            }
+        }
+        let month_total: usize = counts_by_date.values().sum();
+        let active_days = counts_by_date.len();
         let days = month
             .iter_days()
             .take_while(|date| date.month() == month.month());
-        let day_height = px(20.);
+        let day_height = px(40.);
         let cell = || div().h(day_height).flex().items_center().justify_center();
         let month_button = |label, glyph, target: Option<NaiveDate>| {
             target.map(|target| {
                 Self::button_base(label, BUTTON_COLORS)
-                    .w(px(36.))
-                    .h(px(22.))
+                    .w(px(32.))
+                    .h(px(28.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -694,73 +815,178 @@ impl ClipboardView {
 
         div()
             .id("delete-calendar")
+            .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .child(
                 div()
                     .mx_auto()
                     .w_full()
-                    .max_w(px(320.))
+                    .max_w(px(420.))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xaab2c3))
+                            .child("点击高亮日期可删除当天全部记录（含置顶记录）"),
+                    )
+                    .child(
+                        div()
+                            .p_4()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(0x30343e))
+                            .bg(rgb(0x252831))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .children(month_button("上个月", "‹", previous))
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(month.format("%Y 年 %m 月").to_string()),
+                                            )
+                                            .children(month_button("下个月", "›", next)),
+                                    )
+                                    .when(month != current_month, |header| {
+                                        header.child(
+                                            Self::button("本月")
+                                                .px_2()
+                                                .py_1()
+                                                .text_xs()
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.history_panel =
+                                                        Some(HistoryPanel::DeleteDate(current_month));
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .grid()
+                                    .grid_cols(7)
+                                    .gap_1()
+                                    .children(["一", "二", "三", "四", "五", "六", "日"].map(
+                                        |day| {
+                                            div()
+                                                .h(px(24.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(rgb(0x8c95a6))
+                                                .child(day)
+                                        },
+                                    ))
+                                    .children(
+                                        (0..month.weekday().num_days_from_monday())
+                                            .map(|_| cell()),
+                                    )
+                                    .children(days.map(|date| {
+                                        let day = date.day().to_string();
+                                        let is_today = date == today;
+                                        if let Some(&count) = counts_by_date.get(&date) {
+                                            Self::button_base(
+                                                date.to_string(),
+                                                (0x2f3848, 0x713c42),
+                                            )
+                                            .h(day_height)
+                                            .rounded_md()
+                                            .when(is_today, |btn| {
+                                                btn.border_1().border_color(rgb(0x6395d8))
+                                            })
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_center()
+                                            .tab_index(0)
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(day),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x87baff))
+                                                    .child(format!("{count} 条")),
+                                            )
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.confirm_delete_date(date, window, cx);
+                                            }))
+                                            .into_any_element()
+                                        } else {
+                                            cell()
+                                                .rounded_md()
+                                                .when(is_today, |c| {
+                                                    c.border_1().border_color(rgb(0x3a4457))
+                                                })
+                                                .text_color(rgb(0x5b6270))
+                                                .child(day)
+                                                .into_any_element()
+                                        }
+                                    })),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .children(month_button("上个月", "‹", previous))
-                            .child(month.format("%Y 年 %m 月").to_string())
-                            .children(month_button("下个月", "›", next)),
-                    )
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(7)
-                            .gap_0p5()
-                            .children(
-                                ["一", "二", "三", "四", "五", "六", "日"]
-                                    .map(|day| cell().text_color(rgb(0xaab2c3)).child(day)),
-                            )
-                            .children((0..month.weekday().num_days_from_monday()).map(|_| cell()))
-                            .children(days.map(|date| {
-                                let day = date.day().to_string();
-                                if dates_with_records.contains(&date) {
-                                    Self::button_base(date.to_string(), BUTTON_COLORS)
-                                        .h(day_height)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .tab_index(0)
-                                        .child(day)
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgb(0xaab2c3))
+                            .child(if month_total > 0 {
+                                format!("本月 {active_days} 天有记录，共 {month_total} 条")
+                            } else {
+                                "本月暂无记录".to_string()
+                            })
+                            .when(month_total > 0, |bar| {
+                                bar.child(
+                                    Self::button_with_colors("删除本月记录", (0x5a3036, 0x713c42))
+                                        .px_2p5()
+                                        .py_1()
+                                        .text_xs()
                                         .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.confirm_delete_date(date, window, cx);
-                                        }))
-                                        .into_any_element()
-                                } else {
-                                    cell()
-                                        .text_color(rgb(0x8790a2))
-                                        .child(day)
-                                        .into_any_element()
-                                }
-                            })),
+                                            view.confirm_delete_month(month, window, cx);
+                                        })),
+                                )
+                            }),
                     ),
             )
     }
 
     fn history_panel(&self, panel: &HistoryPanel, cx: &Context<Self>) -> Div {
-        let (title, form, submit) = match panel {
+        let (title, form, cancel_label, submit) = match panel {
             HistoryPanel::Edit { input, .. } => (
                 "编辑剪贴板文本",
                 input.clone().into_any_element(),
+                "取消",
                 Some(
                     Self::button_with_colors("保存", PRIMARY_BUTTON_COLORS)
                         .on_click(cx.listener(|view, _, window, cx| view.save_edit(window, cx))),
                 ),
             ),
             HistoryPanel::DeleteDate(month) => (
-                "选择要删除的日期",
+                "按日期删除",
                 self.delete_calendar(*month, cx).into_any_element(),
+                "返回",
                 None,
             ),
         };
@@ -769,29 +995,49 @@ impl ClipboardView {
             .min_h_0()
             .flex()
             .flex_col()
-            .when_else(
-                matches!(panel, HistoryPanel::DeleteDate(_)),
-                |panel| panel.gap_2().p_2(),
-                |panel| panel.gap_3().p_3(),
-            )
-            .child(div().flex_shrink_0().text_base().child(title))
-            .child(form)
-            .when_some(self.panel_error, |panel, error| {
-                panel.child(div().text_color(rgb(0xffacaa)).child(error))
-            })
+            .gap_3()
+            .p_3()
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
-                    .justify_end()
-                    .gap_2()
+                    .items_center()
+                    .justify_between()
                     .child(
-                        Self::button("取消").on_click(cx.listener(|view, _, window, cx| {
-                            view.close_history_panel(window, cx);
-                        })),
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
                     )
-                    .children(submit),
+                    .when(submit.is_none(), |header| {
+                        header.child(Self::button(cancel_label).on_click(cx.listener(
+                            |view, _, window, cx| {
+                                view.close_history_panel(window, cx);
+                            },
+                        )))
+                    }),
             )
+            .child(form)
+            .when_some(self.panel_error, |panel, error| {
+                panel.child(div().text_color(rgb(0xffacaa)).child(error))
+            })
+            .when_some(submit, |panel, submit| {
+                panel.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Self::button(cancel_label).on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.close_history_panel(window, cx);
+                                },
+                            )),
+                        )
+                        .child(submit),
+                )
+            })
     }
 
     fn clear_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -810,6 +1056,9 @@ impl ClipboardView {
                 let _ = view.update(cx, |view, cx| {
                     view.monitor.history.clear();
                     view.selection = None;
+                    if let Some(storage) = &view.storage {
+                        storage.prune_images(&view.monitor.history);
+                    }
                     view.save_history_change(cx);
                 });
             }
@@ -979,7 +1228,7 @@ impl ClipboardView {
                     .items_center()
                     .justify_between()
                     .child(div().text_base().child("设置"))
-                    .child(Self::button("返回列表").on_click(cx.listener(
+                    .child(Self::button("返回").on_click(cx.listener(
                         |view, _, window, cx| {
                             window.blur(cx);
                             view.settings_open = false;
@@ -1253,6 +1502,7 @@ impl ClipboardView {
     fn history_item(
         &self,
         entry: &ClipboardEntry,
+        thumbnail: Option<Arc<Image>>,
         query: &str,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -1309,7 +1559,11 @@ impl ClipboardView {
                         .tray
                         .as_ref()
                         .ok_or_else(|| "无法恢复原来的输入窗口".to_string())
-                        .and_then(|tray| tray.paste(|| view.monitor.copy_entry(id, window)));
+                        .and_then(|tray| {
+                            tray.paste(|| {
+                                view.monitor.copy_entry(id, view.storage.as_ref(), window)
+                            })
+                        });
                     view.status = result
                         .err()
                         .map(|error| (format!("粘贴失败：{error}"), true));
@@ -1323,17 +1577,14 @@ impl ClipboardView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .when_some(
-                        entry.image.as_ref().and_then(|image| image.load()),
-                        |content, image| {
-                            content.child(
-                                img(image)
-                                    .w_full()
-                                    .h(px(124.))
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                        },
-                    )
+                    .when_some(thumbnail, |content, image| {
+                        content.child(
+                            img(image)
+                                .w_full()
+                                .h(px(124.))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
                     .when(!preview.is_empty(), |content| {
                         content.child(
                             div()
@@ -1416,6 +1667,9 @@ impl ClipboardView {
                                             .on_click(cx.listener(move |view, _, _, cx| {
                                                 cx.stop_propagation();
                                                 view.monitor.history.retain(|entry| entry.id != id);
+                                                if let Some(storage) = &view.storage {
+                                                    storage.prune_images(&view.monitor.history);
+                                                }
                                                 view.save_history_change(cx);
                                             })),
                                     ),
@@ -1427,30 +1681,65 @@ impl ClipboardView {
 }
 
 impl ClipboardView {
-    fn history(&self, cx: &Context<Self>) -> Div {
+    fn history(&mut self, cx: &mut Context<Self>) -> Div {
         let query = self.search.read(cx).text.trim().to_lowercase();
-        let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for entry in self.monitor.history.iter().rev().filter(|entry| {
+        let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+        let mut total_matching = 0usize;
+        for (idx, entry) in self.monitor.history.iter().enumerate().rev().filter(|(_, entry)| {
             query.is_empty()
                 || entry.content.to_lowercase().contains(&query)
                 || (entry.image.is_some() && ("图片".contains(&query) || "image".contains(&query)))
         }) {
+            total_matching += 1;
             groups
                 .entry(entry.timestamp.date_naive())
                 .or_default()
-                .push(entry);
+                .push(idx);
         }
         let mut dates = Vec::with_capacity(groups.len());
+        let mut selected_indices = Vec::new();
+        let mut remaining = self.visible_limit;
+        for (date, mut indices) in groups.into_iter().rev() {
+            if remaining == 0 {
+                break;
+            }
+            indices.sort_by_key(|&idx| !self.monitor.history[idx].pinned);
+            let take = indices.len().min(remaining);
+            remaining -= take;
+            selected_indices.push((date, indices[..take].to_vec()));
+        }
+        let rendered_count: usize = selected_indices.iter().map(|(_, v)| v.len()).sum();
         let mut rows = Vec::new();
-        for (date, mut entries) in groups.into_iter().rev() {
+        for (date, indices) in selected_indices {
             let index = rows.len();
             dates.push((date, index));
             rows.push(Self::history_date(date, index, cx.weak_entity()).into_any_element());
-            entries.sort_by_key(|entry| !entry.pinned);
-            rows.extend(
-                entries
-                    .into_iter()
-                    .map(|entry| self.history_item(entry, &query, cx).into_any_element()),
+            for entry_idx in indices {
+                let thumbnail = self.monitor.history[entry_idx]
+                    .image
+                    .as_ref()
+                    .and_then(|image| {
+                        self.thumbnails
+                            .get_or_load(image, self.storage.as_ref())
+                    });
+                let entry = &self.monitor.history[entry_idx];
+                rows.push(
+                    self.history_item(entry, thumbnail, &query, cx)
+                        .into_any_element(),
+                );
+            }
+        }
+        if total_matching > rendered_count {
+            let remaining_count = total_matching - rendered_count;
+            rows.push(
+                Self::button(format!("加载更多（还有 {remaining_count} 条）"))
+                    .w_full()
+                    .justify_center()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.visible_limit += VISIBLE_PAGE_SIZE;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
             );
         }
         let empty = rows.is_empty();
@@ -1507,6 +1796,11 @@ impl ClipboardView {
 
 impl Render for ClipboardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.tray.as_ref().is_none_or(TrayWindow::is_visible) {
+            self.thumbnails.clear();
+            self.visible_limit = DEFAULT_VISIBLE_LIMIT;
+            return div();
+        }
         let content = if let Some(panel) = &self.history_panel {
             self.history_panel(panel, cx).into_any_element()
         } else if self.settings_open {

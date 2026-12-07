@@ -13,6 +13,14 @@ use std::rc::Rc;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(local_data) = std::env::var_os("LOCALAPPDATA") {
+            let path = std::path::PathBuf::from(local_data)
+                .join("SoloClipboard")
+                .join("panic.log");
+            let _ = std::fs::write(path, format!("{info}\n"));
+        }
+    }));
     let startup = std::env::args_os()
         .skip(1)
         .any(|arg| arg == desktop::STARTUP_ARG);
@@ -26,7 +34,7 @@ fn main() {
     let platform = WindowsPlatform::new(false).expect("无法初始化 Windows 平台");
     Application::with_platform(Rc::new(platform)).run(move |cx| {
         cx.set_prompt_builder(ui::render_prompt);
-        let bounds = Bounds::centered(None, size(px(600.0), px(500.0)), cx);
+        let bounds = Bounds::centered(None, size(px(500.0), px(700.0)), cx);
         let previous_window = if startup {
             std::ptr::null_mut()
         } else {
